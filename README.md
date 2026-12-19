@@ -31,8 +31,9 @@ Other capabilities include:
   starting another deletion, and measure actual free space rather than crediting sizes.
 - **Dry runs:** preview deletions, directory cleanup, and share-limit changes
   without changing qBittorrent or the filesystem.
-- **Validated YAML configuration:** catch invalid settings at startup, with an
-  editor schema for completion and inline help.
+- **Validated YAML configuration:** catch invalid settings at startup and reload
+  edits between daemon passes, with an editor schema for completion and inline help.
+- **Optional web app:** live job status, removal countdowns, and guided settings.
 - **Structured logging:** logfmt or JSON output, with optional rotating log files.
 
 ## Quick start
@@ -59,7 +60,47 @@ uv run tarr --config config.yaml --daemon
 ```
 
 The config path defaults to `config.yaml` and can also be set with `CONFIG_FILE`.
-`interval_seconds` controls daemon polling.
+`interval_seconds` controls daemon polling. Before each scheduled daemon pass,
+tarr checks the YAML file for edits and validates changed settings. Save external
+edits atomically where possible. A change waits for any pending content deletion
+to finish confirming before it takes effect. If the file is missing, unreadable,
+invalid, or tarr can’t activate it, **no new jobs run** until the configuration
+recovers. Existing deletion confirmation can continue. One-shot runs still read
+the file just once.
+
+## Web app
+
+Add this to your YAML before starting the daemon, then open
+<http://127.0.0.1:8790>:
+
+```yaml
+web:
+  enabled: true
+  listen_address: 127.0.0.1
+  port: 8790
+```
+
+To serve the app under a URL prefix, set `web.base_path: /tarr` and open
+<http://127.0.0.1:8790/tarr>. The prefix must start with `/` and defaults to
+`null` (serve at `/`). Changing it requires a restart.
+
+The dashboard shows which torrents are tracked for removal and why they’re still
+waiting. A delay ending does not guarantee deletion. **Settings** lets you edit
+connections, trackers, jobs, and system options, and distinguishes saved YAML
+from active settings. Web listener settings require a restart. Settings saves
+rewrite the YAML and don’t preserve comments; keep a private copy if you need
+those comments or want a rollback file. Stored qBittorrent passwords and Arr API
+keys aren’t returned to the browser. Restore or fix invalid YAML on disk to
+resume the daemon without restarting it.
+
+**The web app has no authentication.** Anyone who can reach it can read status
+and, if configuration is writable, change cleanup policies. Keep it on loopback
+or restrict it to a trusted private network; don’t publish it to the internet.
+For a LAN hostname or reverse proxy, add that exact host (without a port) to
+`web.allowed_hosts`. The defaults are `localhost`, `127.0.0.1`, and `::1`.
+A proxy should preserve `Host` and forward the path without stripping the
+configured prefix. Disable buffering for the live stream at `/api/events`
+(or `/tarr/api/events` when the base path is `/tarr`).
 
 ## Configuration
 
@@ -115,7 +156,24 @@ and runs as UID/GID 999.
 
 The supplied storage mounts are writable in `tarr` for selective file deletion.
 Ensure its user can traverse storage and unlink files in their parent directories.
-The configuration mount remains read-only.
+The default configuration mount remains read-only. To support external editors
+that replace the file atomically, mount a dedicated config **directory** instead
+of one file: replace `./config.yaml:/config/config.yaml:ro` with
+`./tarr-config:/config:ro` and put the YAML at `./tarr-config/config.yaml`. A
+single-file mount can remain attached to the old inode after replacement.
+
+For browser editing, mount `./tarr-config:/config` without `:ro` and give the
+container’s UID/GID 999 write access to the config and its parent directory.
+To access the web app from the Docker host, set `web.listen_address: 0.0.0.0`
+inside the container and publish only on host loopback under the `tarr` service:
+
+```yaml
+ports:
+  - "127.0.0.1:8790:8790"
+```
+
+Other containers on the same Docker network may still be able to reach tarr.
+Keep unrelated or untrusted containers off that network.
 
 ## Development
 

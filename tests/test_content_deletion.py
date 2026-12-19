@@ -2,9 +2,11 @@ import datetime
 import os
 from importlib import import_module
 from pathlib import Path
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
+import yaml
 from pydantic import ValidationError
 from structlog.contextvars import bound_contextvars, get_contextvars, merge_contextvars
 from structlog.testing import capture_logs
@@ -972,17 +974,19 @@ def test_changed_metadata_before_request_authorizes_no_deletion(setup, monkeypat
     assert client.deleted == []
 
 
-def test_single_pass_cli_exits_nonzero_when_confirmation_times_out(setup, monkeypatch):
+def test_single_pass_cli_exits_nonzero_when_confirmation_times_out(setup, monkeypatch, tmp_path):
     client, _, coordinator, _ = setup
     torrent = client.add()
     torrent.trackers[0].msg = "unregistered torrent"
     config = configuration(client, remove_unregistered={"enabled": True})
     client.on_delete = lambda _: None
     main_module = import_module("tarr.main")
-    monkeypatch.setattr(main_module, "load_config", lambda _: config)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config.model_dump(mode="json")))
     monkeypatch.setattr(main_module, "build_client", lambda _: client)
     monkeypatch.setattr(main_module, "ContentDeletionCoordinator", lambda *_: coordinator)
-    monkeypatch.setattr("sys.argv", ["tarr"])
+    monkeypatch.setattr(main_module, "setup_logging", Mock())
+    monkeypatch.setattr("sys.argv", ["tarr", "--config", str(path)])
 
     with pytest.raises(SystemExit, match="content deletion remains unconfirmed"):
         main_module.main()
@@ -990,16 +994,21 @@ def test_single_pass_cli_exits_nonzero_when_confirmation_times_out(setup, monkey
     assert client.deleted == [torrent.hash]
 
 
-def test_daemon_retains_same_coordinator_after_failed_pass(setup, monkeypatch):
-    client, config, coordinator, _ = setup
+def test_daemon_retains_same_coordinator_after_failed_pass(setup, monkeypatch, tmp_path):
+    client, config, coordinator, clock = setup
     torrent = client.add()
     client.on_delete = lambda _: None
     coordinator.delete(torrent, lambda _: True)
     main_module = import_module("tarr.main")
-    monkeypatch.setattr(main_module, "load_config", lambda _: config)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config.model_dump(mode="json")))
     monkeypatch.setattr(main_module, "build_client", lambda _: client)
-    monkeypatch.setattr(main_module, "ContentDeletionCoordinator", lambda *_: coordinator)
-    monkeypatch.setattr("sys.argv", ["tarr", "--daemon"])
+    monkeypatch.setattr(main_module, "setup_logging", Mock())
+    monkeypatch.setattr("tarr.daemon.ContentDeletionCoordinator", lambda *_: coordinator)
+    wake = Mock(spec=Event)
+    wake.wait.side_effect = clock.sleep
+    monkeypatch.setattr("tarr.daemon.Event", Mock(side_effect=[wake, Event()]))
+    monkeypatch.setattr("sys.argv", ["tarr", "--daemon", "--config", str(path)])
     observed = []
 
     def reconcile(*_args, deletion_coordinator, **_kwargs):

@@ -2,12 +2,13 @@ import argparse
 import datetime
 import os
 import pathlib
-import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from typing import Any, Protocol
 
 import qbittorrentapi
 import structlog
+import yaml
 from pydantic import ValidationError
 from qbittorrentapi.torrents import TorrentStatusesT
 from structlog.contextvars import bound_contextvars
@@ -24,12 +25,13 @@ from tarr.config import (
     RemoveUnregisteredConfig,
     TrackerConfig,
     category_is_included,
-    load_config,
+    parse_config,
     removal_category_name,
 )
 from tarr.deletion import ContentDeletionCoordinator
 from tarr.logging import setup_logging
 from tarr.seed_limits import desired_limits, limits_met, matched_trackers, required_limits_met
+from tarr.status import DaemonStatus
 
 log = structlog.stdlib.get_logger("tarr")
 
@@ -49,7 +51,7 @@ def _torrent_context(torrent: Any) -> dict[str, Any]:
     }
 
 
-def build_client(cfg: QBittorrentConfig) -> qbittorrentapi.Client:
+def build_client(cfg: QBittorrentConfig, *, require_login: bool = False) -> qbittorrentapi.Client:
     client = qbittorrentapi.Client(
         host=cfg.host,
         username=cfg.username,
@@ -59,6 +61,8 @@ def build_client(cfg: QBittorrentConfig) -> qbittorrentapi.Client:
     try:
         client.auth_log_in()
     except qbittorrentapi.LoginFailed as e:
+        if require_login:
+            raise
         with bound_contextvars(error=str(e)):
             log.warning("failed to connect to qBittorrent")
 
@@ -124,7 +128,10 @@ def remove_unregistered(
     dry_run: bool = False,
     arrs: dict[str, ArrConfig] | None = None,
     deletion_coordinator: ContentDeletionCoordinator | None = None,
+    *,
+    status: DaemonStatus | None = None,
 ) -> None:
+    job = "remove_unregistered"
     log.info("checking for unregistered torrents...")
 
     coordinator = deletion_coordinator or ContentDeletionCoordinator(
@@ -161,6 +168,14 @@ def remove_unregistered(
 
                     first_seen = unregistered_first_seen[torrent.hash]
                     time_unregistered = now - first_seen
+                    if status is not None:
+                        status.observe(
+                            job,
+                            torrent,
+                            first_seen,
+                            delay,
+                            "delay" if time_unregistered < delay else "evaluating",
+                        )
 
                     if time_unregistered >= delay:
 
@@ -175,7 +190,10 @@ def remove_unregistered(
                                     )
                                 )
                                 and removal_allowed(
-                                    current.hash, cfg.arr_instances(current.category), arrs or {}
+                                    current.hash,
+                                    cfg.arr_instances(current.category),
+                                    arrs or {},
+                                    on_blocked=_arr_observer(status, job, torrent),
                                 )
                             )
 
@@ -193,8 +211,13 @@ def remove_unregistered(
                                     current, verify_tracker=False
                                 ),
                             )
-                            if removed and not dry_run:
-                                unregistered_first_seen.pop(torrent.hash, None)
+                            if removed:
+                                if dry_run:
+                                    if status is not None:
+                                        status.reason(job, torrent.hash, "preview")
+                                        status.action(job, "preview", torrent)
+                                else:
+                                    unregistered_first_seen.pop(torrent.hash, None)
                     else:
                         remaining = delay - time_unregistered
                         with bound_contextvars(
@@ -209,6 +232,21 @@ def remove_unregistered(
         with bound_contextvars(torrent=torrent_hash):
             log.debug("torrent no longer unregistered; clearing tracking state")
             unregistered_first_seen.pop(torrent_hash, None)
+    if status is not None:
+        status.prune(job, set(unregistered_first_seen))
+
+
+def _arr_observer(
+    status: DaemonStatus | None, job: str, torrent: Any
+) -> Callable[[str], None] | None:
+    if status is None:
+        return None
+
+    def blocked(reason: str) -> None:
+        status.reason(job, torrent.hash, reason)
+        status.action(job, reason, torrent)
+
+    return blocked
 
 
 def remove_stopped(
@@ -217,7 +255,10 @@ def remove_stopped(
     stopped_first_seen: dict[str, datetime.datetime],
     dry_run: bool = False,
     deletion_coordinator: ContentDeletionCoordinator | None = None,
+    *,
+    status: DaemonStatus | None = None,
 ) -> None:
+    job = "remove_stopped"
     log.info("checking for stopped torrents...")
     cfg = config.remove_stopped
     coordinator = deletion_coordinator or ContentDeletionCoordinator(
@@ -248,6 +289,14 @@ def remove_stopped(
 
             first_seen = stopped_first_seen[torrent.hash]
             time_stopped = now - first_seen
+            if status is not None:
+                status.observe(
+                    job,
+                    torrent,
+                    first_seen,
+                    delay,
+                    "delay" if time_stopped < delay else "evaluating",
+                )
 
             if time_stopped < delay:
                 remaining = delay - time_stopped
@@ -260,6 +309,8 @@ def remove_stopped(
 
             trackers = matched_trackers(config, torrent)
             if not required_limits_met(torrent, trackers):
+                if status is not None:
+                    status.reason(job, torrent.hash, "tracker_retention")
                 continue
 
             active_limits_met = limits_met(
@@ -276,6 +327,8 @@ def remove_stopped(
             ):
                 if not active_limits_met:
                     log.debug("torrent does not meet removal criteria")
+                    if status is not None:
+                        status.reason(job, torrent.hash, "share_limits")
                     continue
 
             def allowed(current: Any) -> bool:
@@ -290,7 +343,10 @@ def remove_stopped(
                         current.max_ratio,
                     )
                     and removal_allowed(
-                        current.hash, cfg.arr_instances(current.category), config.arrs
+                        current.hash,
+                        cfg.arr_instances(current.category),
+                        config.arrs,
+                        on_blocked=_arr_observer(status, job, torrent),
                     )
                 )
 
@@ -308,21 +364,34 @@ def remove_stopped(
                 else:
                     removed = allowed(torrent)
                     if removed and not dry_run:
+                        if status is not None:
+                            status.action(job, "metadata_requested", torrent)
                         torrent.delete(delete_files=False)
-                if removed and not dry_run:
-                    stopped_first_seen.pop(torrent.hash, None)
+                        if status is not None:
+                            status.action(job, "metadata_accepted", torrent)
+                if removed:
+                    if dry_run:
+                        if status is not None:
+                            status.reason(job, torrent.hash, "preview")
+                            status.action(job, "preview", torrent)
+                    else:
+                        stopped_first_seen.pop(torrent.hash, None)
 
     stale_hashes = set(stopped_first_seen) - currently_stopped
     for torrent_hash in stale_hashes:
         with bound_contextvars(torrent=torrent_hash):
             log.debug("torrent no longer completed and stopped; clearing tracking state")
             stopped_first_seen.pop(torrent_hash, None)
+    if status is not None:
+        status.prune(job, set(stopped_first_seen))
 
 
 def set_seed_limits(
     client: TorrentsClient,
     config: Config,
     dry_run: bool = False,
+    *,
+    status: DaemonStatus | None = None,
 ) -> None:
     cfg = config.set_seed_limits
 
@@ -397,6 +466,10 @@ def set_seed_limits(
                     if supports_share_limits_mode:
                         share_limits["share_limits_mode"] = target_mode
                     torrent.set_share_limits(**share_limits)
+                if status is not None:
+                    status.action(
+                        "set_seed_limits", "preview" if dry_run else "limits_set", torrent
+                    )
 
 
 def maintain_free_space(
@@ -404,7 +477,10 @@ def maintain_free_space(
     config: Config,
     dry_run: bool = False,
     deletion_coordinator: ContentDeletionCoordinator | None = None,
+    *,
+    status: DaemonStatus | None = None,
 ) -> None:
+    job = "maintain_free_space"
     log.info("maintaining free space...")
     cfg = config.maintain_free_space
     coordinator = deletion_coordinator or ContentDeletionCoordinator(
@@ -421,13 +497,31 @@ def maintain_free_space(
         raise ValueError("configure maintain_free_space.free_space_path before cleanup")
     threshold = cfg.free_space_threshold_bytes
     free_space = coordinator.free_space(path)
+    observed = free_space
     attempted: set[str] = set()
+
+    def report_space() -> None:
+        if status is not None:
+            status.update(
+                free_space={
+                    "observed_bytes": observed,
+                    "target_bytes": threshold,
+                    "estimated_bytes": free_space if dry_run else None,
+                }
+            )
+
+    report_space()
 
     def allowed(current: Any) -> bool:
         return (
             cfg.includes_category(current.category)
             and required_limits_met(current, matched_trackers(config, current))
-            and removal_allowed(current.hash, cfg.arr_instances(current.category), config.arrs)
+            and removal_allowed(
+                current.hash,
+                cfg.arr_instances(current.category),
+                config.arrs,
+                on_blocked=_arr_observer(status, job, current),
+            )
         )
 
     while free_space < threshold:
@@ -447,7 +541,8 @@ def maintain_free_space(
         torrent, trackers, priority = candidates[0]
         attempted.add(torrent.hash)
         if not dry_run:
-            free_space = coordinator.free_space(path)
+            free_space = observed = coordinator.free_space(path)
+            report_space()
             if free_space >= threshold:
                 break
         with bound_contextvars(
@@ -464,6 +559,8 @@ def maintain_free_space(
             if not allowed(torrent):
                 continue
             log.info("torrent selected to reclaim free space")
+            if status is not None:
+                status.action(job, "free_space_selected", torrent)
             removed = coordinator.delete(
                 torrent,
                 allowed,
@@ -476,14 +573,27 @@ def maintain_free_space(
         if dry_run:
             if removed:
                 free_space += coordinator.estimated_reclaimed_bytes
+                if status is not None:
+                    status.action(job, "preview", torrent)
         else:
-            free_space = coordinator.free_space(path)
+            free_space = observed = coordinator.free_space(path)
+        report_space()
     log.info(
         "free-space cleanup finished",
         free_space_bytes=free_space,
         threshold_bytes=threshold,
         estimated=dry_run,
     )
+
+
+@contextmanager
+def _running_job(job: str, status: DaemonStatus | None):
+    if status is not None:
+        status.start_job(job)
+    with bound_contextvars(job=job):
+        yield
+    if status is not None:
+        status.finish_job(job)
 
 
 def run(
@@ -493,18 +603,21 @@ def run(
     dry_run: bool = False,
     stopped_first_seen: dict[str, datetime.datetime] | None = None,
     deletion_coordinator: ContentDeletionCoordinator | None = None,
+    *,
+    status: DaemonStatus | None = None,
 ) -> None:
     log.info("starting run...")
     coordinator = deletion_coordinator or ContentDeletionCoordinator(
         client, config.content_deletion
     )
+    coordinator.status = status
     coordinator.begin_pass(dry_run=dry_run)
 
     if stopped_first_seen is None:
         stopped_first_seen = {}
 
     if config.remove_unregistered.enabled:
-        with bound_contextvars(job="remove_unregistered"):
+        with _running_job("remove_unregistered", status):
             remove_unregistered(
                 client,
                 config.remove_unregistered,
@@ -512,22 +625,25 @@ def run(
                 dry_run,
                 arrs=config.arrs,
                 deletion_coordinator=coordinator,
+                status=status,
             )
 
     if config.set_seed_limits.enabled:
-        with bound_contextvars(job="set_seed_limits"):
-            set_seed_limits(client, config, dry_run)
+        with _running_job("set_seed_limits", status):
+            set_seed_limits(client, config, dry_run, status=status)
 
     if config.remove_stopped.enabled:
-        with bound_contextvars(job="remove_stopped"):
-            remove_stopped(client, config, stopped_first_seen, dry_run, coordinator)
+        with _running_job("remove_stopped", status):
+            remove_stopped(client, config, stopped_first_seen, dry_run, coordinator, status=status)
 
     if config.maintain_free_space.enabled:
-        with bound_contextvars(job="maintain_free_space"):
-            maintain_free_space(client, config, dry_run, coordinator)
+        with _running_job("maintain_free_space", status):
+            maintain_free_space(client, config, dry_run, coordinator, status=status)
+        if status is not None and coordinator.unresolved:
+            status.stale("maintain_free_space")
 
     if config.cleanup_empty_dirs.enabled:
-        with bound_contextvars(job="cleanup_empty_dirs"):
+        with _running_job("cleanup_empty_dirs", status):
             cleanup_empty_dirs(client, config.cleanup_empty_dirs, dry_run)
 
 
@@ -551,7 +667,8 @@ def main():
     args = parser.parse_args()
 
     try:
-        config = load_config(args.config)
+        config_data = args.config.read_bytes()
+        config = parse_config(config_data)
     except FileNotFoundError:
         raise SystemExit(f"config file not found: {args.config}")
     except ValidationError as e:
@@ -560,6 +677,8 @@ def main():
             for error in e.errors(include_input=False, include_url=False)
         )
         raise SystemExit(f"invalid config file {args.config}:\n{errors}") from None
+    except (ValueError, OSError, yaml.YAMLError, RecursionError):
+        raise SystemExit(f"cannot read or parse config file: {args.config}") from None
 
     setup_logging(config.logging)
     warn_category_overlaps(config)
@@ -569,20 +688,11 @@ def main():
     if args.dry_run:
         log.info("dry-run mode: no torrents or directories will be modified")
 
-    unregistered_first_seen: dict[str, datetime.datetime] = {}
-    stopped_first_seen: dict[str, datetime.datetime] = {}
-    coordinator = ContentDeletionCoordinator(client, config.content_deletion)
     log.warning("pending content deletion state is memory-only; restart clears the guard")
 
     if not args.daemon:
-        run(
-            client,
-            config,
-            unregistered_first_seen,
-            dry_run=args.dry_run,
-            stopped_first_seen=stopped_first_seen,
-            deletion_coordinator=coordinator,
-        )
+        coordinator = ContentDeletionCoordinator(client, config.content_deletion)
+        run(client, config, {}, dry_run=args.dry_run, deletion_coordinator=coordinator)
         if coordinator.pending is not None:
             raise SystemExit("content deletion remains unconfirmed")
         return
@@ -590,20 +700,25 @@ def main():
     with bound_contextvars(interval_seconds=config.interval_seconds):
         log.info("running in daemon mode")
 
-    while True:
-        try:
-            run(
-                client,
-                config,
-                unregistered_first_seen,
-                dry_run=args.dry_run,
-                stopped_first_seen=stopped_first_seen,
-                deletion_coordinator=coordinator,
-            )
-        except Exception:
-            log.exception("run failed")
+    from tarr.config_file import ConfigStore
+    from tarr.daemon import Daemon
 
-        time.sleep(config.interval_seconds)
+    daemon = Daemon(
+        ConfigStore(args.config),
+        config_data,
+        config,
+        client,
+        args.dry_run,
+        runner=run,
+        connect=lambda settings: build_client(settings, require_login=True),
+        on_config_change=warn_category_overlaps,
+    )
+    if config.web.enabled:
+        from tarr.web import serve_web
+
+        serve_web(daemon)
+    else:
+        daemon.serve_forever()
 
 
 if __name__ == "__main__":

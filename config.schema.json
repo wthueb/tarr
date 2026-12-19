@@ -865,6 +865,78 @@
       ],
       "title": "TrackerConfig",
       "type": "object"
+    },
+    "WebConfig": {
+      "additionalProperties": false,
+      "description": "Optional, unauthenticated operator UI. Listener changes require a restart.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "description": "Serve the web app in daemon mode only.",
+          "examples": [
+            false,
+            true
+          ],
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "listen_address": {
+          "default": "127.0.0.1",
+          "description": "Address to bind the web server.",
+          "examples": [
+            "127.0.0.1"
+          ],
+          "title": "Listen Address",
+          "type": "string"
+        },
+        "port": {
+          "default": 8790,
+          "description": "Port to bind the web server.",
+          "examples": [
+            8790
+          ],
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Port",
+          "type": "integer"
+        },
+        "base_path": {
+          "anyOf": [
+            {
+              "pattern": "^/",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "URL path prefix such as /tarr. Omit or use null to serve at the root.",
+          "examples": [
+            null,
+            "/tarr"
+          ],
+          "title": "Base Path"
+        },
+        "allowed_hosts": {
+          "description": "Exact hostnames or IP addresses browsers may use, without ports or wildcards.",
+          "examples": [
+            [
+              "localhost",
+              "127.0.0.1",
+              "::1"
+            ]
+          ],
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Allowed Hosts",
+          "type": "array"
+        }
+      },
+      "title": "WebConfig",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -1110,6 +1182,18 @@
         }
       ]
     },
+    "web": {
+      "$ref": "#/$defs/WebConfig",
+      "description": "Optional daemon web app, with no authentication. Restrict network access.",
+      "examples": [
+        {
+          "base_path": null,
+          "enabled": false,
+          "listen_address": "127.0.0.1",
+          "port": 8790
+        }
+      ]
+    },
     "arrs": {
       "additionalProperties": {
         "$ref": "#/$defs/ArrConfig"
@@ -1249,6 +1333,12 @@
       "logging": {
         "format": "logfmt",
         "level": "INFO"
+      },
+      "web": {
+        "base_path": null,
+        "enabled": false,
+        "listen_address": "127.0.0.1",
+        "port": 8790
       },
       "arrs": {
         "radarr": {

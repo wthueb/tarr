@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dashboard · tarr</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="assets/style.css">
+  <script type="module" src="assets/dashboard.js"></script>
+</head>
+<body>
+  <header class="topbar"><div class="shell top-inner">
+    <a class="brand" href="./">tarr</a>
+    <nav aria-label="Main navigation"><a href="./" aria-current="page">Dashboard</a><a href="settings">Settings</a></nav>
+    <span class="connection badge" id="connection" role="status">Connecting</span>
+  </div></header>
+  <main class="shell" id="main">
+    <header class="page-title"><p class="kicker">Daemon overview</p><h1>Dashboard</h1><p>Monitor torrent retention, cleanup, and the next reconciliation pass.</p></header>
+    <aside id="config-notice" class="notice" role="status" hidden></aside>
+    <aside id="pending" class="notice" role="status" hidden></aside>
+    <div class="metrics" aria-label="Daemon summary">
+      <section class="card metric"><h2>Daemon</h2><p class="value" id="phase">Loading…</p><p id="pass-detail">Waiting for status</p></section>
+      <section class="card metric"><h2>Next pass</h2><p class="value" id="next-pass">—</p><p id="last-pass">No pass yet</p></section>
+      <section class="card metric"><h2>Free space</h2><p class="value" id="free-space">—</p><p id="space-detail">No measurement yet</p></section>
+    </div>
+    <section class="jobs" aria-labelledby="jobs-title"><h2 id="jobs-title">Jobs</h2><ul id="jobs" class="job-list"></ul></section>
+    <section class="card board" aria-labelledby="removals-title">
+      <header><h2 id="removals-title">Pending removal</h2><p>Tracked by the daemon. A delay ending does not guarantee removal.</p></header>
+      <div id="removals"></div>
+    </section>
+    <section class="card board" aria-labelledby="activity-title">
+      <header><h2 id="activity-title">Recent activity</h2><p>Most recent first, since this daemon started.</p></header>
+      <ol id="activity" class="feed"></ol>
+      <p id="no-activity" class="empty">No activity recorded yet.</p>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -64,6 +65,8 @@ def removal_allowed(
     torrent_hash: str,
     instances: list[str],
     arrs: dict[str, ArrConfig],
+    *,
+    on_blocked: Callable[[str], None] | None = None,
 ) -> bool:
     for instance in instances:
         try:
@@ -73,6 +76,8 @@ def removal_allowed(
                     torrent=torrent_hash,
                     arr=instance,
                 )
+                if on_blocked is not None:
+                    on_blocked("arr_queue")
                 return False
         except Exception as error:
             log.warning(
@@ -81,5 +86,7 @@ def removal_allowed(
                 arr=instance,
                 error_type=type(error).__name__,
             )
+            if on_blocked is not None:
+                on_blocked("arr_unavailable")
             return False
     return True

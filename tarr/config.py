@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import pathlib
+import re
 from collections.abc import Iterable
 from typing import Annotated, Literal
 from urllib.parse import urlparse
@@ -710,9 +712,75 @@ class QBittorrentConfig(BaseModel):
     )
     username: str = Field(description="WebUI login username.", examples=["admin"])
     password: str = Field(
+        repr=False,
         description="WebUI login password. Replace the placeholder and treat as a secret.",
         examples=["replace-me"],
     )
+
+
+def normalize_web_host(value: str) -> str:
+    if "%" in value:
+        raise ValueError("scoped IP addresses are not supported")
+    try:
+        return ipaddress.ip_address(value).compressed
+    except ValueError:
+        if len(value) > 253 or not all(
+            re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+            for label in value.split(".")
+        ):
+            raise ValueError("use an exact hostname or IP address without a port") from None
+        return value.lower()
+
+
+class WebConfig(BaseModel):
+    """Optional, unauthenticated operator UI. Listener changes require a restart."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(
+        default=False, description="Serve the web app in daemon mode only.", examples=[False, True]
+    )
+    listen_address: str = Field(
+        default="127.0.0.1", description="Address to bind the web server.", examples=["127.0.0.1"]
+    )
+    port: int = Field(
+        default=8790, ge=1, le=65535, description="Port to bind the web server.", examples=[8790]
+    )
+    base_path: str | None = Field(
+        default=None,
+        pattern=r"^/",
+        description="URL path prefix such as /tarr. Omit or use null to serve at the root.",
+        examples=[None, "/tarr"],
+    )
+    allowed_hosts: list[str] = Field(
+        default_factory=lambda: ["localhost", "127.0.0.1", "::1"],
+        min_length=1,
+        description="Exact hostnames or IP addresses browsers may use, without ports or wildcards.",
+        examples=[["localhost", "127.0.0.1", "::1"]],
+    )
+
+    @field_validator("listen_address")
+    @classmethod
+    def _validate_address(cls, value: str) -> str:
+        return normalize_web_host(value)
+
+    @field_validator("base_path")
+    @classmethod
+    def _validate_base_path(cls, value: str | None) -> str | None:
+        if value is None or value == "/":
+            return value
+        path = value.removesuffix("/")
+        if not all(
+            segment not in (".", "..") and re.fullmatch(r"[A-Za-z0-9._~!$&'()*+,;=:@-]+", segment)
+            for segment in path[1:].split("/")
+        ):
+            raise ValueError("use slash-separated URL path segments without '.' or '..'")
+        return path
+
+    @field_validator("allowed_hosts")
+    @classmethod
+    def _validate_hosts(cls, values: list[str]) -> list[str]:
+        return [normalize_web_host(value) for value in values]
 
 
 class Config(BaseModel):
@@ -894,6 +962,13 @@ class Config(BaseModel):
         description="Structured stdout and optional rotating file logs; defaults to INFO/logfmt.",
         examples=[{"level": "INFO", "format": "logfmt"}],
     )
+    web: WebConfig = Field(
+        default_factory=WebConfig,
+        description="Optional daemon web app, with no authentication. Restrict network access.",
+        examples=[
+            {"enabled": False, "listen_address": "127.0.0.1", "port": 8790, "base_path": None}
+        ],
+    )
     arrs: dict[str, ArrConfig] = Field(
         default_factory=dict,
         description=(
@@ -963,11 +1038,12 @@ class Config(BaseModel):
         ]
 
 
-def load_config(path: pathlib.Path) -> Config:
-    with path.open() as f:
-        raw = yaml.safe_load(f)
-
+def parse_config(data: bytes) -> Config:
+    raw = yaml.safe_load(data)
     if not isinstance(raw, dict):
-        raise ValueError(f"config file {path} is empty or not a mapping")
-
+        raise ValueError("configuration must be a nonempty YAML mapping")
     return Config.model_validate(raw)
+
+
+def load_config(path: pathlib.Path) -> Config:
+    return parse_config(path.read_bytes())

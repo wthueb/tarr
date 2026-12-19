@@ -1,5 +1,6 @@
 import pathlib
 from importlib import import_module
+from threading import Event
 from unittest.mock import Mock
 
 import pytest
@@ -117,19 +118,21 @@ def test_daemon_uses_root_polling_interval(tmp_path, monkeypatch):
     )
     client = Mock()
     run = Mock()
-    sleep = Mock(side_effect=KeyboardInterrupt)
+    wake = Mock(spec=Event)
+    wake.wait.side_effect = KeyboardInterrupt
+    monkeypatch.setattr("tarr.daemon.Event", Mock(side_effect=[wake, Event()]))
     monkeypatch.setattr("sys.argv", ["tarr", "--config", str(path), "--daemon"])
     monkeypatch.setattr(main_module, "build_client", Mock(return_value=client))
     monkeypatch.setattr(main_module, "setup_logging", Mock())
     monkeypatch.setattr(main_module, "run", run)
-    monkeypatch.setattr(main_module.time, "sleep", sleep)
 
     with pytest.raises(KeyboardInterrupt):
         main_module.main()
 
     run.assert_called_once()
     assert run.call_args.args[0] is client
-    sleep.assert_called_once_with(120)
+    wake.wait.assert_called_once()
+    assert wake.wait.call_args.args[0] == pytest.approx(120, abs=0.05)
 
 
 def test_tracker_delete_priority_defaults_to_zero():

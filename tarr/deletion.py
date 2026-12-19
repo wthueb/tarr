@@ -10,6 +10,7 @@ from typing import Any
 import structlog
 
 from tarr.config import ContentDeletionConfig
+from tarr.status import DaemonStatus
 from tarr.storage import DirectoryMapping
 
 log = structlog.stdlib.get_logger("tarr")
@@ -166,17 +167,18 @@ class ContentDeletionCoordinator:
         self.pending: PendingDeletion | None = None
         self.blocked = False
         self.estimated_reclaimed_bytes = 0
+        self.status: DaemonStatus | None = None
 
     @property
     def unresolved(self) -> bool:
         return self.pending is not None or self.blocked
 
-    def begin_pass(self, dry_run: bool = False) -> None:
-        if dry_run:
-            return
-        self.blocked = False
-        if self.pending is not None:
-            self._confirm()
+    def begin_pass(self, dry_run: bool = False) -> bool:
+        if not dry_run:
+            self.blocked = False
+            if self.pending is not None:
+                self._confirm()
+        return not self.unresolved
 
     def free_space(self, path: pathlib.Path) -> int:
         return self.storage.available(path)[0]
@@ -323,6 +325,8 @@ class ContentDeletionCoordinator:
         self.estimated_reclaimed_bytes = 0
         if self.unresolved:
             log.warning("content deletion blocked by unconfirmed operation", torrent=torrent.hash)
+            if self.status is not None:
+                self.status.content_check_failed(torrent, "awaiting_other_deletion")
             return False
         stopped = False
         requested = False
@@ -418,11 +422,17 @@ class ContentDeletionCoordinator:
                 shared_file_count=len(paths - owned),
                 delete_files=delete_files,
             )
+            if self.status is not None:
+                self.status.content("requested", torrent_hash, current)
             self.client.torrents_delete(torrent_hashes=torrent_hash, delete_files=delete_files)
             return self._confirm()
         except Exception as error:
             if self.pending is not None:
                 self.blocked = True
+                if self.status is not None:
+                    self.status.content("unconfirmed", torrent_hash)
+            elif self.status is not None and torrent is not None:
+                self.status.content_check_failed(torrent, "deletion_check_failed")
             log.warning(
                 "content deletion could not be verified",
                 torrent=torrent_hash,
@@ -469,6 +479,8 @@ class ContentDeletionCoordinator:
             confirmed = False
         if not confirmed:
             self.blocked = True
+            if self.status is not None:
+                self.status.content("unconfirmed", pending.torrent_hash)
             log.warning(
                 "content deletion remains unconfirmed; further content deletion blocked",
                 torrent=pending.torrent_hash,
@@ -482,4 +494,6 @@ class ContentDeletionCoordinator:
         )
         self.pending = None
         self.blocked = False
+        if self.status is not None:
+            self.status.content("confirmed", pending.torrent_hash)
         return True

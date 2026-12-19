@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Settings · tarr</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="assets/style.css">
+  <script type="module" src="assets/settings.js"></script>
+</head>
+<body>
+  <header class="topbar"><div class="shell top-inner">
+    <a class="brand" href="./">tarr</a>
+    <nav aria-label="Main navigation"><a href="./">Dashboard</a><a href="settings" aria-current="page">Settings</a></nav>
+    <span class="connection badge" id="connection" role="status">Connecting</span>
+  </div></header>
+  <main class="shell" id="main">
+    <header class="page-title"><p class="kicker">Configuration</p><h1>Settings</h1><p>Edit the daemon’s YAML configuration. Changes apply at a safe pass boundary.</p></header>
+    <aside class="notice" id="activation" role="status" hidden></aside>
+    <aside class="notice warning" id="readonly" role="status" hidden>The configuration is read-only to tarr. Edit the YAML file externally to apply changes.</aside>
+    <aside class="notice" id="result" role="status" hidden></aside>
+    <section class="card error-summary" id="errors" aria-labelledby="errors-title" hidden>
+      <h2 id="errors-title">Check these settings</h2><ul id="error-list"></ul>
+    </section>
+    <form id="settings" novalidate>
+      <nav class="section-nav" id="groups" aria-label="Settings groups"></nav>
+      <div id="fields" class="settings-fields"></div>
+      <div class="actions">
+        <button type="button" class="secondary" id="reload">Reload YAML</button>
+        <button type="button" class="secondary" id="validate" disabled>Validate</button>
+        <button type="submit" id="save" disabled>Save settings</button>
+      </div>
+    </form>
+  </main>
+</body>
+</html>
